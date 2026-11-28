@@ -81,6 +81,15 @@ impl IndexerHealth {
         snapshot.reason = Some("provider_unavailable");
     }
 
+    pub(super) fn recovering_leadership(&self) {
+        let mut snapshot = self.state.lock().unwrap();
+        if snapshot.status != IndexerStatus::Halted {
+            snapshot.status = IndexerStatus::Starting;
+            snapshot.ready = false;
+            snapshot.reason = Some("leadership_recovering");
+        }
+    }
+
     pub fn halt(&self, reason: &'static str) {
         let mut snapshot = self.state.lock().unwrap();
         snapshot.status = IndexerStatus::Halted;
