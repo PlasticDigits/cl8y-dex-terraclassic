@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::config::Config;
 use crate::db::queries::state;
@@ -18,6 +21,14 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+const LEADERSHIP_INTERVAL: Duration = Duration::from_millis(500);
+const LEADERSHIP_CONNECT_BUDGET: Duration = Duration::from_secs(5);
+
+enum SessionEnd {
+    Finished(Result<(), BoxError>),
+    LostLeadership,
+}
 
 pub async fn run_indexer(
     pool: PgPool,
@@ -51,30 +62,88 @@ pub async fn run_indexer_with_health(
     fee_discount_registry_health: FeeDiscountRegistryHealth,
     health: IndexerHealth,
 ) -> Result<(), BoxError> {
-    let worker_cancel = cancel.child_token();
-    let mut workers = JoinSet::new();
-    let result = tokio::select! {
-        biased;
-        _ = worker_cancel.cancelled() => Ok(()),
-        result = run_indexer_inner(pool, lcd, config, worker_cancel.clone(), oracle_prices,
-            venus_vfdusd, fee_discount_registry_health, &health, &mut workers) => result,
-    };
-    if let Err(error) = &result {
-        let reason = error
-            .downcast_ref::<block_indexer::BlockIndexError>()
-            .map_or("indexing_failure", |error| {
-                if matches!(error, block_indexer::BlockIndexError::ReorgDetected { .. }) {
-                    "reorg"
-                } else {
-                    "block_integrity_failure"
+    use block_indexer::BlockIndexError;
+
+    let result = async {
+        let mut initialized = false;
+        while let Some(mut lock_conn) =
+            acquire_leadership(&config.database_url, &cancel, &health).await?
+        {
+            let worker_cancel = cancel.child_token();
+            let mut workers = JoinSet::new();
+            let writing_height = AtomicI64::new(0);
+            let end = tokio::select! {
+                biased;
+                _ = worker_cancel.cancelled() => SessionEnd::Finished(Ok(())),
+                _ = watch_leadership(&mut lock_conn, &health) => SessionEnd::LostLeadership,
+                result = run_indexer_inner(pool.clone(), lcd.clone(), config.clone(),
+                    worker_cancel.clone(), oracle_prices.clone(), venus_vfdusd.clone(),
+                    fee_discount_registry_health.clone(), &health, &mut workers, &mut initialized,
+                    &writing_height) => SessionEnd::Finished(result),
+            };
+
+            let height = writing_height.load(Ordering::Relaxed);
+            let outcome = match end {
+                SessionEnd::LostLeadership if height > 0 => {
+                    health.halt("leadership_lost_during_write");
+                    Some(Err(
+                        BlockIndexError::LeadershipLostDuringWrite { height }.into()
+                    ))
                 }
-            });
+                SessionEnd::LostLeadership => None,
+                SessionEnd::Finished(Err(ref error))
+                    if matches!(
+                        error.downcast_ref::<BlockIndexError>(),
+                        Some(BlockIndexError::PrewriteDatabase { .. })
+                    ) =>
+                {
+                    None
+                }
+                SessionEnd::Finished(result) => Some(result),
+            };
+            if outcome.is_none() {
+                health.recovering_leadership();
+            }
+            worker_cancel.cancel();
+            workers.shutdown().await;
+
+            if let Some(BlockIndexError::LeadershipLostDuringWrite { height }) = outcome
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .and_then(|error| error.downcast_ref::<BlockIndexError>())
+            {
+                // Reuse the permanent replay refusal when the pool is reachable.
+                // The lost session may already be gone, so never auto-replay this height.
+                block_indexer::quarantine_interrupted_write(&pool, *height).await;
+            }
+            drop(lock_conn);
+
+            if let Some(result) = outcome {
+                return result;
+            }
+            tracing::warn!("Indexer leadership unavailable before block writes; reacquiring");
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(LEADERSHIP_INTERVAL) => {},
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = &result {
+        let reason = match error.downcast_ref::<BlockIndexError>() {
+            Some(BlockIndexError::ReorgDetected { .. }) => "reorg",
+            Some(BlockIndexError::LeadershipLostDuringWrite { .. }) => {
+                "leadership_lost_during_write"
+            }
+            Some(_) => "block_integrity_failure",
+            None => "indexing_failure",
+        };
         health.halt(reason);
     } else {
         health.stopped();
     }
-    worker_cancel.cancel();
-    workers.shutdown().await;
     result
 }
 
@@ -98,6 +167,77 @@ fn spawn_worker<F>(
     });
 }
 
+async fn acquire_leadership(
+    database_url: &str,
+    cancel: &CancellationToken,
+    health: &IndexerHealth,
+) -> Result<Option<PgConnection>, sqlx::Error> {
+    // Dedicated sessions release the lock when dropped, unlike pool checkouts.
+    let mut connection = None;
+    let mut last_wait_log = None;
+    loop {
+        let attempt = async {
+            let conn = match connection.as_mut() {
+                Some(conn) => conn,
+                None => connection.insert(PgConnection::connect(database_url).await?),
+            };
+            state::try_acquire_poller_lock(conn).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            result = tokio::time::timeout(LEADERSHIP_CONNECT_BUDGET, attempt) => result,
+        };
+        match result {
+            Ok(Ok(true)) => {
+                tracing::info!("Acquired indexer poller advisory lock");
+                return Ok(connection);
+            }
+            Ok(Ok(false)) => {
+                if last_wait_log.is_none_or(|last: std::time::Instant| {
+                    last.elapsed() >= Duration::from_secs(10)
+                }) {
+                    tracing::warn!(
+                        "Another indexer holds the poller lock; waiting (overlapping deploy?)"
+                    );
+                    last_wait_log = Some(std::time::Instant::now());
+                }
+            }
+            Ok(Err(error)) if !block_indexer::connection_unavailable(&error) => return Err(error),
+            _ => {
+                health.recovering_leadership();
+                connection = None;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(LEADERSHIP_INTERVAL) => {},
+        }
+    }
+}
+
+async fn watch_leadership(connection: &mut PgConnection, health: &IndexerHealth) {
+    loop {
+        tokio::time::sleep(LEADERSHIP_INTERVAL).await;
+        if !matches!(
+            tokio::time::timeout(
+                LEADERSHIP_INTERVAL,
+                sqlx::query("SELECT 1").execute(&mut *connection)
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            // An integrity failure already owns the terminal outcome and may
+            // still be recording its durable error. Let it finish.
+            if health.halt_token().is_cancelled() {
+                std::future::pending::<()>().await;
+            }
+            return;
+        }
+    }
+}
+
 async fn run_indexer_inner(
     pool: PgPool,
     lcd: LcdClient,
@@ -108,79 +248,40 @@ async fn run_indexer_inner(
     fee_discount_registry_health: FeeDiscountRegistryHealth,
     health: &IndexerHealth,
     workers: &mut JoinSet<()>,
+    initialized: &mut bool,
+    writing_height: &AtomicI64,
 ) -> Result<(), BoxError> {
-    // Dedicated session (not a pool checkout): advisory locks survive `PoolConnection` return.
-    let mut lock_conn = sqlx::PgConnection::connect(&config.database_url).await?;
-    let mut last_wait_log = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .unwrap_or_else(std::time::Instant::now);
-    loop {
-        if cancel.is_cancelled() {
-            tracing::info!("Indexer shutting down before acquiring poller lock");
-            return Ok(());
+    if !*initialized {
+        tracing::info!("Starting pair discovery from factory...");
+        if let Err(e) = pair_discovery::sync_all_pairs(&pool, &lcd, &config.factory_address).await {
+            tracing::error!("Initial pair sync failed: {}", e);
         }
-        if state::try_acquire_poller_lock(&mut lock_conn).await? {
-            tracing::info!("Acquired indexer poller advisory lock");
-            break;
+
+        // Heal swap_amm hops dropped by UNIQUE (tx_hash, source, ordinal) before first
+        // rollup (GitLab #1269). Replay cannot: trade_exists skips swap insert.
+        if let Err(e) =
+            crate::db::queries::protocol_fees::backfill_missing_swap_amm_fees(&pool).await
+        {
+            tracing::error!("swap_amm hop fee backfill failed: {e}");
         }
-        if last_wait_log.elapsed() >= Duration::from_secs(10) {
-            tracing::warn!("Another indexer holds the poller lock; waiting (overlapping deploy?)");
-            last_wait_log = std::time::Instant::now();
+
+        if let Err(e) =
+            crate::db::queries::traders::heal_trader_lifetime_from_swaps_if_needed(&pool).await
+        {
+            tracing::error!("trader lifetime heal failed: {e}");
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            _ = cancel.cancelled() => {
-                tracing::info!("Indexer shutting down before acquiring poller lock");
-                return Ok(());
-            }
+
+        // Token + trader windows too — do not wait for the 5 min loop (GitLab #577 **D5**).
+        volume_aggregator::refresh_all_volume_windows(&pool, true).await;
+
+        // Heal leftover 18-dec undercounts after NUMERIC(38,18) overflow (#676).
+        if let Err(e) =
+            super::position_tracker::repair_positions_if_trade_count_mismatch(&pool).await
+        {
+            tracing::error!("trader_positions rebuild failed: {e}");
         }
-    }
-    // The dedicated lock session is monitored even while the poller is awaiting a provider.
-    // Session loss latches unready and cancels owned work; bounded heartbeat detection
-    // can briefly overlap another writer, so this is not distributed exactly-once delivery.
-    let lock_health = health.clone();
-    let lock_cancel = cancel.clone();
-    spawn_worker(workers, &cancel, health, async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !matches!(
-                tokio::time::timeout(
-                    Duration::from_millis(500),
-                    sqlx::query("SELECT 1").execute(&mut lock_conn)
-                )
-                .await,
-                Ok(Ok(_))
-            ) {
-                lock_health.halt("leadership_lost");
-                lock_cancel.cancel();
-                break;
-            }
-        }
-    });
 
-    tracing::info!("Starting pair discovery from factory...");
-    if let Err(e) = pair_discovery::sync_all_pairs(&pool, &lcd, &config.factory_address).await {
-        tracing::error!("Initial pair sync failed: {}", e);
-    }
-
-    // Heal swap_amm hops dropped by UNIQUE (tx_hash, source, ordinal) before first
-    // rollup (GitLab #1269). Replay cannot: trade_exists skips swap insert.
-    if let Err(e) = crate::db::queries::protocol_fees::backfill_missing_swap_amm_fees(&pool).await {
-        tracing::error!("swap_amm hop fee backfill failed: {e}");
-    }
-
-    if let Err(e) =
-        crate::db::queries::traders::heal_trader_lifetime_from_swaps_if_needed(&pool).await
-    {
-        tracing::error!("trader lifetime heal failed: {e}");
-    }
-
-    // Token + trader windows too — do not wait for the 5 min loop (GitLab #577 **D5**).
-    volume_aggregator::refresh_all_volume_windows(&pool, true).await;
-
-    // Heal leftover 18-dec undercounts after NUMERIC(38,18) overflow (#676).
-    if let Err(e) = super::position_tracker::repair_positions_if_trade_count_mismatch(&pool).await {
-        tracing::error!("trader_positions rebuild failed: {e}");
+        *initialized = true;
     }
 
     let vol_pool = pool.clone();
@@ -308,7 +409,11 @@ async fn run_indexer_inner(
         .await;
     });
 
-    let mut last_indexed = state::get_last_indexed_height(&pool).await?;
+    let mut last_indexed = state::get_last_indexed_height(&pool)
+        .await
+        .map_err(|error| {
+            block_indexer::prewrite_state_error(health.snapshot().checkpoint_height, error)
+        })?;
     if last_indexed == 0 {
         if let Some(start) = config.start_block {
             last_indexed = start.saturating_sub(1);
@@ -405,7 +510,7 @@ async fn run_indexer_inner(
                 }
             }
 
-            match block_indexer::index_block_with_retries_cancel(
+            match block_indexer::index_block_while_leader(
                 &pool,
                 &lcd,
                 &config,
@@ -413,6 +518,7 @@ async fn run_indexer_inner(
                 &ustc_price,
                 &cancel,
                 health,
+                writing_height,
             )
             .await
             {

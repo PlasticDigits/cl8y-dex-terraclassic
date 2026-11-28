@@ -2,7 +2,10 @@
 //!
 //! Invariants: [`docs/indexer-invariants.md`](../../../docs/indexer-invariants.md) — GitLab **#236**.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -52,10 +55,53 @@ pub enum BlockIndexError {
         #[source]
         source: sqlx::Error,
     },
+    #[error("database connection unavailable before writes at height {height}")]
+    PrewriteDatabase {
+        height: i64,
+        #[source]
+        source: sqlx::Error,
+    },
+    #[error("indexing leadership lost while writing block {height}")]
+    LeadershipLostDuringWrite { height: i64 },
     #[error(
         "block {height} failed after {attempts} attempts; indexer halted (see indexer_failed_blocks)"
     )]
     MaxRetriesExceeded { height: i64, attempts: u32 },
+}
+
+pub(super) fn connection_unavailable(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(error) => matches!(
+            error.code().as_deref(),
+            Some("08000" | "08001" | "08003" | "08006" | "57P01" | "57P02" | "57P03")
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn prewrite_state_error(height: i64, source: sqlx::Error) -> BlockIndexError {
+    if connection_unavailable(&source) {
+        BlockIndexError::PrewriteDatabase { height, source }
+    } else {
+        BlockIndexError::State { height, source }
+    }
+}
+
+pub(super) async fn quarantine_interrupted_write(pool: &PgPool, height: i64) {
+    let message = format!("{UNSAFE_BLOCK_FAILURE_PREFIX}leadership lost during block writes");
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        state::record_failed_block(pool, height, &message),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!(height, %error, "Failed to quarantine interrupted block write");
+        }
+        Err(_) => tracing::error!(height, "Interrupted block write quarantine timed out"),
+    }
 }
 
 /// Only typed availability/capacity failures may bypass the fatal retry budget.
@@ -161,7 +207,7 @@ pub async fn verify_checkpoint_unchanged(
 
     let (db_height, stored) = state::get_indexer_checkpoint(pool)
         .await
-        .map_err(|e| BlockIndexError::State { height, source: e })?;
+        .map_err(|e| prewrite_state_error(height, e))?;
 
     if db_height != height {
         tracing::warn!(
@@ -210,6 +256,17 @@ pub async fn index_block(
     height: i64,
     ustc_price: &oracle::SharedPrice,
 ) -> Result<IndexedBlockMeta, BlockIndexError> {
+    index_block_with_write_phase(pool, lcd, config, height, ustc_price, None).await
+}
+
+async fn index_block_with_write_phase(
+    pool: &PgPool,
+    lcd: &LcdClient,
+    config: &Config,
+    height: i64,
+    ustc_price: &oracle::SharedPrice,
+    writing_height: Option<&AtomicI64>,
+) -> Result<IndexedBlockMeta, BlockIndexError> {
     let block_hash = lcd
         .get_block_hash(height)
         .await
@@ -226,9 +283,17 @@ pub async fn index_block(
 
     let tx_count = txs.len();
 
-    if !txs.is_empty() {
-        let block_time = resolve_block_time(lcd, height, txs[0].timestamp.as_deref()).await?;
+    let block_time = match txs.first() {
+        Some(tx) => Some(resolve_block_time(lcd, height, tx.timestamp.as_deref()).await?),
+        None => None,
+    };
+    // From here through checkpoint completion, the poller must halt if
+    // leadership is lost because a write may have already persisted.
+    if let Some(writing_height) = writing_height {
+        writing_height.store(height, Ordering::Relaxed);
+    }
 
+    if let Some(block_time) = block_time {
         parser::process_block_txs(pool, lcd, config, &txs, height, block_time, ustc_price)
             .await
             .map_err(|e| BlockIndexError::ProcessingFailed { height, source: e })?;
@@ -255,6 +320,10 @@ pub async fn index_block(
         .await
         .map_err(|e| BlockIndexError::State { height, source: e })?;
 
+    if let Some(writing_height) = writing_height {
+        writing_height.store(0, Ordering::Relaxed);
+    }
+
     tracing::info!(
         height,
         tx_count,
@@ -276,7 +345,7 @@ pub async fn index_block_with_retries(
     height: i64,
     ustc_price: &oracle::SharedPrice,
 ) -> Result<IndexedBlockMeta, BlockIndexError> {
-    index_block_with_retry_policy(pool, lcd, config, height, ustc_price, None).await
+    index_block_with_retry_policy(pool, lcd, config, height, ustc_price, None, None).await
 }
 
 pub async fn index_block_with_retries_cancel(
@@ -295,6 +364,29 @@ pub async fn index_block_with_retries_cancel(
         height,
         ustc_price,
         Some((cancel, health)),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn index_block_while_leader(
+    pool: &PgPool,
+    lcd: &LcdClient,
+    config: &Config,
+    height: i64,
+    ustc_price: &oracle::SharedPrice,
+    cancel: &CancellationToken,
+    health: &IndexerHealth,
+    writing_height: &AtomicI64,
+) -> Result<IndexedBlockMeta, BlockIndexError> {
+    index_block_with_retry_policy(
+        pool,
+        lcd,
+        config,
+        height,
+        ustc_price,
+        Some((cancel, health)),
+        Some(writing_height),
     )
     .await
 }
@@ -306,6 +398,7 @@ async fn index_block_with_retry_policy(
     height: i64,
     ustc_price: &oracle::SharedPrice,
     lifecycle: Option<(&CancellationToken, &IndexerHealth)>,
+    writing_height: Option<&AtomicI64>,
 ) -> Result<IndexedBlockMeta, BlockIndexError> {
     // A fresh process must not forget that an earlier attempt left incomplete
     // projections. Read before upstream work; only explicit reviewed repair and
@@ -327,10 +420,11 @@ async fn index_block_with_retry_policy(
     let previous = match previous {
         Ok(message) => message,
         Err(source) => {
-            if let Some((_, health)) = lifecycle {
+            let error = prewrite_state_error(height, source);
+            if let (BlockIndexError::State { .. }, Some((_, health))) = (&error, lifecycle) {
                 health.halt("block_integrity_failure");
             }
-            return Err(BlockIndexError::State { height, source });
+            return Err(error);
         }
     };
     if previous
@@ -353,7 +447,16 @@ async fn index_block_with_retry_policy(
                 health,
                 Some(height),
                 Duration::from_millis(config.poll_interval_ms),
-                || index_block(pool, lcd, config, height, ustc_price),
+                || {
+                    index_block_with_write_phase(
+                        pool,
+                        lcd,
+                        config,
+                        height,
+                        ustc_price,
+                        writing_height,
+                    )
+                },
             )
             .await
         } else {
@@ -361,7 +464,9 @@ async fn index_block_with_retry_policy(
         };
         match result {
             Err(e @ BlockIndexError::Cancelled)
-            | Err(e @ BlockIndexError::UnsafeFailurePending { .. }) => return Err(e),
+            | Err(e @ BlockIndexError::UnsafeFailurePending { .. })
+            | Err(e @ BlockIndexError::PrewriteDatabase { .. })
+            | Err(e @ BlockIndexError::LeadershipLostDuringWrite { .. }) => return Err(e),
             Ok(meta) => return Ok(meta),
             Err(e @ BlockIndexError::ReorgDetected { .. }) => return Err(e),
             Err(e @ BlockIndexError::MaxRetriesExceeded { .. }) => return Err(e),

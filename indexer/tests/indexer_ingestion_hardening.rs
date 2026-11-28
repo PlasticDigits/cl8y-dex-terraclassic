@@ -76,6 +76,223 @@ async fn mount_block_txs_json(server: &MockServer, height: i64, body: serde_json
         .await;
 }
 
+async fn poller_lock_pid(pool: &sqlx::PgPool) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_locks
+         WHERE locktype = 'advisory' AND granted AND objsubid = 1
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid::bigint = $1 AND objid::bigint = $2",
+    )
+    .bind(state::POLLER_ADVISORY_LOCK_KEY >> 32)
+    .bind(state::POLLER_ADVISORY_LOCK_KEY & 0xffff_ffff)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn terminate_fixture_leader(pool: &sqlx::PgPool, pid: i32) {
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 1000)")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(terminated);
+}
+
+struct PollerRecoveryFixture {
+    pool: sqlx::PgPool,
+    head: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    cancel: tokio_util::sync::CancellationToken,
+    health: cl8y_dex_indexer::indexer::lifecycle::IndexerHealth,
+    task: tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
+    server: MockServer,
+}
+
+async fn poller_recovery_fixture(checkpoint: i64) -> PollerRecoveryFixture {
+    use cl8y_dex_indexer::indexer::{
+        fee_discount_registry_health::FeeDiscountRegistryHealth, lifecycle::IndexerHealth, poller,
+        venus_vfdusd,
+    };
+    use std::sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let pool = setup_pool().await;
+    clean_db(&pool).await;
+    state::set_indexer_checkpoint(&pool, checkpoint, "STORED")
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    common::lcd_mock::mock_chain_identity(&server, "columbus-5").await;
+    let head = Arc::new(AtomicI64::new(checkpoint));
+    let latest = head.clone();
+    Mock::given(method("GET"))
+        .and(path("/cosmos/base/tendermint/v1beta1/blocks/latest"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(block_json(latest.load(Ordering::Relaxed), "HEAD"))
+        })
+        .mount(&server)
+        .await;
+    mount_block_at_height(&server, checkpoint, "STORED").await;
+    mount_block_at_height(&server, checkpoint + 1, "RECOVERED").await;
+    mount_empty_block_txs(&server, checkpoint + 1).await;
+    let config = Config {
+        factory_address: String::new(),
+        fee_discount_address: None,
+        wrap_mapper_address: None,
+        poll_interval_ms: 50,
+        ..test_config()
+    };
+    let cancel = CancellationToken::new();
+    let health = IndexerHealth::default();
+    let task = tokio::spawn(poller::run_indexer_with_health(
+        pool.clone(),
+        lcd_client(&server),
+        config,
+        cancel.clone(),
+        oracle::OraclePriceHandles::new(),
+        venus_vfdusd::new_shared_venus(),
+        FeeDiscountRegistryHealth::from_config(None),
+        health.clone(),
+    ));
+    PollerRecoveryFixture {
+        pool,
+        head,
+        cancel,
+        health,
+        task,
+        server: server,
+    }
+}
+
+async fn wait_for_condition(mut condition: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !condition().await {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("poller recovery condition timed out");
+}
+
+#[tokio::test]
+async fn recovery1464_poller_reacquires_lost_session_and_resumes_checkpoint() {
+    use sqlx::Connection;
+    use std::sync::atomic::Ordering;
+
+    let checkpoint = 91_040;
+    let pending = checkpoint + 1;
+    let fixture = poller_recovery_fixture(checkpoint).await;
+    wait_for_condition(async || fixture.health.snapshot().ready).await;
+    let leader = poller_lock_pid(&fixture.pool).await.unwrap();
+    let mut peer = sqlx::PgConnection::connect(&test_config().database_url)
+        .await
+        .unwrap();
+
+    terminate_fixture_leader(&fixture.pool, leader).await;
+    wait_for_condition(async || state::try_acquire_poller_lock(&mut peer).await.unwrap()).await;
+    wait_for_condition(async || fixture.health.snapshot().reason == Some("leadership_recovering"))
+        .await;
+    fixture.head.store(pending, Ordering::Relaxed);
+    assert_eq!(
+        state::get_indexer_checkpoint(&fixture.pool).await.unwrap(),
+        (checkpoint, Some("STORED".into()))
+    );
+    assert!(!fixture.task.is_finished());
+    assert!(!fixture.health.snapshot().ready);
+    assert!(!fixture.health.halt_token().is_cancelled());
+    peer.close().await.unwrap();
+
+    wait_for_condition(async || {
+        let snapshot = fixture.health.snapshot();
+        snapshot.ready && snapshot.checkpoint_height == pending
+    })
+    .await;
+    assert_ne!(poller_lock_pid(&fixture.pool).await, Some(leader));
+    assert_eq!(
+        state::get_indexer_checkpoint(&fixture.pool).await.unwrap(),
+        (pending, Some("RECOVERED".into()))
+    );
+    let failures: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM indexer_failed_blocks WHERE height = $1")
+            .bind(pending)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(failures, 0);
+    fixture.cancel.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(2), fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recovery1464_poller_quarantines_leadership_loss_during_checkpoint_write() {
+    use std::sync::atomic::Ordering;
+
+    let checkpoint = 92_040;
+    let pending = checkpoint + 1;
+    let fixture = poller_recovery_fixture(checkpoint).await;
+    wait_for_condition(async || fixture.health.snapshot().ready).await;
+    let leader = poller_lock_pid(&fixture.pool).await.unwrap();
+    let mut blocker = fixture.pool.begin().await.unwrap();
+    sqlx::query("SELECT value FROM indexer_state WHERE key = $1 FOR UPDATE")
+        .bind(state::KEY_LAST_INDEXED_HEIGHT)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    fixture.head.store(pending, Ordering::Relaxed);
+    wait_for_condition(async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+            AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO indexer_state%')",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+
+    terminate_fixture_leader(&fixture.pool, leader).await;
+    wait_for_condition(async || {
+        fixture.health.snapshot().reason == Some("leadership_lost_during_write")
+    })
+    .await;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(6), fixture.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<block_indexer::BlockIndexError>(),
+        Some(block_indexer::BlockIndexError::LeadershipLostDuringWrite { height }) if *height == pending
+    ));
+    blocker.rollback().await.unwrap();
+    assert!(fixture.health.halt_token().is_cancelled());
+    assert_eq!(
+        state::get_indexer_checkpoint(&fixture.pool).await.unwrap(),
+        (checkpoint, Some("STORED".into()))
+    );
+    let error = block_indexer::index_block_with_retries(
+        &fixture.pool,
+        &lcd_client(&fixture.server),
+        &test_config(),
+        pending,
+        &oracle::new_shared_price(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        block_indexer::BlockIndexError::UnsafeFailurePending { height } if height == pending
+    ));
+}
+
 async fn seed_minimal_pair(pool: &sqlx::PgPool, pair_address: &str) {
     let asset_0: i32 = sqlx::query_scalar(
         "INSERT INTO assets (denom, is_cw20, name, symbol, decimals)

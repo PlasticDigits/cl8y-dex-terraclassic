@@ -21,16 +21,24 @@ Provider admission deferral and retryable availability pause the same pending he
 using a cancellation-aware interval clamped to 50 ms–30 s. They do not consume the
 finite prewrite-LCD error attempt budget. Nonavailability processing/database/state
 errors halt immediately rather than replaying partial writes. No failed height is successfully skipped.
-Reorg, checkpoint/hash mismatch, block-integrity/accounting/database failure and
-leadership loss halt unsafe work visibly. The API remains available; halted integrity
-state blocks executable quotes, while transient provider unavailability permits only
-still-qualified cached quotes. Expired or missing prerequisites always fail closed.
-Retrying availability never manufactures accounting success or renews timestamps.
+Reorg, checkpoint/hash mismatch and block-integrity failures halt unsafe work visibly.
+The API remains available. Halted integrity state blocks executable quotes, while
+transient availability permits only still-qualified cached quotes. Expired or missing
+prerequisites always fail closed. Retrying availability never manufactures accounting
+success or renews timestamps.
 
-The dedicated leadership lock connection is monitored with a 500 ms heartbeat and
-500 ms bounded probe. Detected loss cancels child workers; owned tasks join when the
-poller exits. Brief detection overlap is possible; this is not distributed exactly-once
-processing. Checkpoint/idempotency boundaries still determine economic replay safety.
+The dedicated lock session has a 500 ms heartbeat with a 500 ms probe budget.
+If leadership is lost before any pending block writes, the poller stops that
+session's workers, reports `starting` with reason `leadership_recovering` and
+reacquires the lock with a cancellation-aware 500 ms delay. It reloads the persisted
+checkpoint after acquiring the lock. The serving API and its independently
+scheduled quote observation workers keep their own lifecycles.
+
+Leadership loss during a possible block write reports `leadership_lost_during_write`
+and requires integrity review. The poller attempts to record the existing unsafe
+replay marker within five seconds. If PostgreSQL is unavailable and the marker
+cannot be saved, review the pending block before rolling a replacement. Brief
+overlap is possible during session loss detection.
 Oracle observation expiry belongs to the oracle owner's task set, so dropping its
 owner cancels the timer. Already-started blocking CPU work for bounded local deeper
 quote search can finish naturally; cancellation does not preempt that computation.
