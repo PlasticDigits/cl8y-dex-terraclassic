@@ -4,7 +4,7 @@
 # Build context: repository root
 #   docker build -f docker/indexer/Dockerfile -t cl8y-dex-indexer .
 
-FROM rust:1.99-bookworm@sha256:e12566d5abc17a0da741628782cdb504b68b8961f5bfcf677936bf3e8b32de29 AS builder
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 
 WORKDIR /build
 # Normalize vendored Swagger asset timestamps for repeatable native bytecode.
@@ -20,7 +20,7 @@ COPY indexer/ ./
 RUN cargo build --locked --release \
   && strip target/release/cl8y-dex-indexer
 
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates libssl3 curl \
